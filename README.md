@@ -117,7 +117,10 @@ size already matches, so it is cheap to repeat. Flags: `--json`, `--no-download`
 
 The server speaks stdio and exposes eight read-only tools.
 
-DeepSeek Harness (`~/.dsh/profiles/desktop/cordis.patch.yml`):
+DeepSeek Harness (`~/.dsh/profiles/desktop/cordis.patch.yml`): add the snippet below to the profile
+patch, then restart the app or let the profile hot-reload. `serverName: moodle` must be unique per
+DSH profile — if an older `moodle` entry already exists, replace or rename it instead of adding a
+second server.
 
 ```yaml
 - insert:
@@ -129,8 +132,13 @@ DeepSeek Harness (`~/.dsh/profiles/desktop/cordis.patch.yml`):
         command: node
         args: [/absolute/path/to/moodle-mcp/mcp-server.mjs]
         cwd: /absolute/path/to/moodle-mcp
-        failOnStartupError: false
+        toolCallTimeoutMs: 300000
+        failOnStartupError: true
 ```
+
+`command: node` uses the `PATH` of the process that launched DSH; if the app is started from the
+GUI and Node comes from nvm/asdf, pass the absolute path to the binary instead — see
+[`examples/dsh-cordis.patch.yml`](examples/dsh-cordis.patch.yml).
 
 Claude Desktop (`claude_desktop_config.json`) and most other clients:
 

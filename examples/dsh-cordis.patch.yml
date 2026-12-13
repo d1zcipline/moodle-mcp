@@ -1,6 +1,11 @@
 # Drop-in snippet for DeepSeek Harness (and any Cordis-based DSH profile).
 # Add it to ~/.dsh/profiles/desktop/cordis.patch.yml, then restart the app or let the
 # profile hot-reload. Replace /absolute/path/to/moodle-mcp with your clone path.
+#
+# command must be an absolute path to node: DSH started from the GUI does not inherit
+# the shell PATH, so a bare "node" from nvm/asdf is not found.
+# A machine-local bundle under dsh/ is optional, is not published, and must not be
+# installed alongside this patch — serverName has to stay unique.
 
 - insert:
     - id: mcp-moodle
@@ -8,8 +13,9 @@
       config:
         serverName: moodle
         transport: stdio
-        command: node
+        command: /absolute/path/to/node
         args:
           - /absolute/path/to/moodle-mcp/mcp-server.mjs
         cwd: /absolute/path/to/moodle-mcp
-        failOnStartupError: false
+        toolCallTimeoutMs: 300000
+        failOnStartupError: true

@@ -14,6 +14,9 @@ moodle-data/
 *.bak
 tls-chain.pem
 
+# machine-local DSH bundle config (absolute paths, keychain references) - never commit
+dsh/
+
 .DS_Store
 .idea/
 .vscode/
