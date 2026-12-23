@@ -14,8 +14,14 @@ moodle-data/
 *.bak
 tls-chain.pem
 
-# machine-local DSH bundle config (absolute paths, keychain references) - never commit
-dsh/
+# DSH bundle: the patch and PLAN hold machine-local absolute paths and keychain
+# references, so they stay untracked. The portable manifest, locale, docs and icon
+# are shared so engine requirements travel with the repo.
+dsh/*
+!dsh/package.json
+!dsh/icon.svg
+!dsh/locale/
+!dsh/docs/
 
 .DS_Store
 .idea/

@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Moodle course access",
+    "description": "Reads your Moodle courses, assignments, deadlines and files through the moodle-mcp server. Start with the course list, then pass a course id or the id from a Moodle URL to inspect a module, read assignment details and submission status, list and download files, or mirror a whole course into a local folder. Read-only: there are no submit or upload tools. Credentials stay in the moodle-mcp vault on this machine, never in this profile; the plugin needs that clone and an initialized vault, and turning it off removes the mcp__moodle__* tools. Large course downloads run under a five-minute call timeout. The clone and the credential vault stay on this machine: after moving the clone, run 'node cli.mjs vault init' again.",
+    "detail": "docs/DETAIL.md"
+  }
+}
