@@ -1,14 +1,16 @@
 #!/usr/bin/env node
 // Command line interface over the same library the MCP server uses.
 import path from 'node:path';
-import readline from 'node:readline';
+import { createInterface } from 'node:readline/promises';
+import { Writable } from 'node:stream';
 import {
   connect,
   ROOT,
   VAULT_FILE,
   LEGACY_CREDS,
   LEGACY_TOKEN,
-  saveCredentials,
+  initializeProfile,
+  assertSecureSite,
   loadCredentials,
   deleteCredentials,
   migrateLegacySecrets,
@@ -33,7 +35,7 @@ const flags = new Set(argv.filter((a) => a.startsWith('--')));
 const args = argv.slice(1).filter((a) => !a.startsWith('--'));
 
 function out(...a) {
-  process.stdout.write(a.join(' ') + '\n');
+  process.stdout.write(scrub(a.join(' ')) + '\n');
 }
 
 // `cli.mjs courses | head` closes the pipe early — that is not an error.
@@ -47,7 +49,10 @@ function need(arg, name) {
     out(`Missing argument: ${name}`);
     process.exit(2);
   }
-  return arg;
+  if (!/^\d+$/.test(arg) || !Number.isSafeInteger(Number(arg)) || Number(arg) < 1) {
+    throw new Error('Expected a positive integer for ' + name);
+  }
+  return Number(arg);
 }
 
 async function probe() {
@@ -93,13 +98,13 @@ async function site() {
   const i = ctx.info;
   out(
     JSON.stringify(
-      {
+      scrub({
         userid: i.userid,
         fullname: i.fullname,
         sitename: i.sitename,
         release: i.release,
         functions: (i.functions || []).length,
-      },
+      }),
       null,
       2,
     ),
@@ -109,7 +114,7 @@ async function site() {
 async function courses() {
   const ctx = await connect();
   const list = await ctx.ws.courses();
-  if (flags.has('--json')) return out(JSON.stringify(list, null, 2));
+  if (flags.has('--json')) return out(JSON.stringify(scrub(list), null, 2));
   out(`Courses: ${list.length}\n`);
   for (const c of list) {
     out(`  ${String(c.id).padStart(6)}  ${c.fullname}`);
@@ -135,7 +140,7 @@ async function cm() {
   const cmid = need(args[0], 'cmid');
   const ctx = await connect();
   const info = await resolveModule(ctx, cmid);
-  if (flags.has('--json')) return out(JSON.stringify(info, null, 2));
+  if (flags.has('--json')) return out(JSON.stringify(scrub(info), null, 2));
   out(`Module ${info.cmid}: ${info.name}`);
   out(`  type:  ${info.modname}`);
   out(`  course: ${info.courseid}`);
@@ -159,39 +164,43 @@ async function files() {
   const ctx = await connect();
   const sections = await ctx.ws.courseContents(courseid);
   const list = allFiles(sections);
-  if (flags.has('--json')) return out(JSON.stringify(list, null, 2));
+  if (flags.has('--json')) return out(JSON.stringify(scrub(list), null, 2));
   out(`Files: ${list.length}\n`);
   for (const f of list) out(`  [${humanSize(f.filesize).padStart(9)}] ${f.section} / ${f.filename}`);
 }
 
 async function assign() {
-  const id = need(args[0], 'cmid or assignid');
+  const id = need(args[0], 'cmid');
   const ctx = await connect();
   const info = await resolveModule(ctx, id);
   if (!info.assignment) {
     out(`Module ${id} is "${info.modname}", not an assignment: ${info.name}`);
     return;
   }
-  out(JSON.stringify({ assignment: info.assignment, status: info.status }, null, 2));
+  out(JSON.stringify(scrub({ assignment: info.assignment, status: info.status }), null, 2));
 }
 
 async function dump() {
   const courseid = need(args[0], 'courseid');
   const outIdx = argv.indexOf('--out');
-  const outDir = outIdx > -1 ? path.resolve(argv[outIdx + 1]) : path.join(ROOT, 'moodle-data', String(courseid));
+  const outDir = outIdx > -1 ? path.resolve(argv[outIdx + 1]) : path.resolve(process.env.MOODLE_DATA_DIR || path.join(ROOT, 'moodle-data'), String(courseid));
   const ctx = await connect();
-  out(`Dumping course ${courseid} -> ${outDir}`);
+  const progress = (line) => process.stderr.write(scrub(line) + '\n');
+  progress(`Dumping course ${courseid} -> ${outDir}`);
   const summary = await dumpCourse(ctx, courseid, {
     outDir,
     download: !flags.has('--no-download'),
-    log: (m) => out(m),
+    includeStatus: flags.has('--include-status'),
+    log: progress,
   });
-  out('');
-  out(`Done: ${summary.course.fullname}`);
-  out(`  sections: ${summary.sections}, modules: ${summary.modules}, assignments: ${summary.assignments.length}`);
-  out(`  files: ${summary.files}, downloaded: ${summary.downloaded}, skipped: ${summary.skipped}, failed: ${summary.failed}`);
-  out(`  structure: ${path.join(outDir, 'structure.md')}`);
-  if (flags.has('--json')) out(JSON.stringify(summary, null, 2));
+  progress('');
+  progress(`Done: ${summary.course.fullname}`);
+  progress(`  sections: ${summary.sections}, modules: ${summary.modules}, assignments: ${summary.assignments.length}`);
+  progress(`  files: ${summary.files}, downloaded: ${summary.downloaded}, skipped: ${summary.skipped}, failed: ${summary.failed}`);
+  progress(`  structure: ${path.join(outDir, 'structure.md')}`);
+  progress('  attachment failures: ' + summary.attachmentsFailed + ', status failures: ' + summary.statusesFailed);
+  if (summary.failed) process.exitCode = 1;
+  if (flags.has('--json')) out(JSON.stringify(scrub(summary), null, 2));
 }
 
 /* ------------------------------------------------------------------ vault */
@@ -202,29 +211,43 @@ function flagValue(name) {
   return i > -1 && argv[i + 1] ? argv[i + 1] : '';
 }
 
-function ask(question) {
-  return new Promise((resolve) => {
-    const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
-    rl.question(question, (answer) => {
-      rl.close();
-      resolve(String(answer || '').trim());
-    });
-  });
+function siteAddress(input) {
+  const value = normalizeBaseUrl(input);
+  if (!value || /\s|[\\@?#]/.test(value)) throw new Error('Enter a Moodle hostname or HTTPS site URL.');
+  const bare = /^[^/:]+(?::\d+)?(?:\/.*)?$/.test(value);
+  return assertSecureSite(bare ? 'https://' + value : value);
 }
 
-/** Ask for a secret without echoing it. */
-function askHidden(question) {
-  return new Promise((resolve) => {
-    const rl = readline.createInterface({ input: process.stdin, output: process.stdout, terminal: true });
-    const write = process.stdout.write.bind(process.stdout);
-    rl._writeToOutput = () => {};
-    write(question);
-    rl.question('', (answer) => {
-      rl.close();
-      write('\n');
-      resolve(String(answer || ''));
-    });
+async function promptCredentials(baseUrl, username, password) {
+  // Keep the terminal in raw mode across all questions. Suppress every
+  // readline redraw during password entry, including backspace and paste.
+  let hidden = false;
+  const output = new Writable({
+    write(chunk, encoding, done) {
+      if (!hidden) process.stdout.write(chunk);
+      done();
+    },
   });
+  const rl = createInterface({ input: process.stdin, output, terminal: true, historySize: 0 });
+  const controller = new AbortController();
+  rl.once('SIGINT', () => rl.close());
+  rl.once('close', () => controller.abort());
+  const ask = (label) => rl.question(label, { signal: controller.signal });
+  try {
+    baseUrl = siteAddress(baseUrl || await ask('Moodle site (hostname or HTTPS URL): '));
+    username = username || (await ask('Moodle username: ')).trim();
+    if (!username) throw new Error('Moodle username is required.');
+    if (!password) {
+      hidden = true;
+      process.stdout.write('Password (input hidden, press Enter to submit): ');
+      password = await ask('');
+    }
+    if (!password) throw new Error('Password is required.');
+    return { baseUrl, username, password };
+  } finally {
+    rl.close();
+    if (hidden) process.stdout.write('\n');
+  }
 }
 
 async function readStdinLines() {
@@ -253,10 +276,10 @@ async function collectCredentials() {
     baseUrl = baseUrl || normalizeBaseUrl(b);
     username = username || String(u || '').trim();
     password = password || String(p || '');
-    return { baseUrl, username, password };
+    return { baseUrl: siteAddress(baseUrl), username, password };
   }
 
-  if (baseUrl && username && password) return { baseUrl, username, password };
+  if (baseUrl && username && password) return { baseUrl: siteAddress(baseUrl), username, password };
 
   if (!process.stdin.isTTY) {
     throw new Error(
@@ -264,33 +287,19 @@ async function collectCredentials() {
     );
   }
 
-  const site = baseUrl || (await ask('Moodle site URL (https://...): '));
-  const user = username || (await ask('Moodle username: '));
-  const pass = password || (await askHidden('Password (not echoed): '));
-  return { baseUrl: normalizeBaseUrl(site), username: user.trim(), password: pass };
+  return promptCredentials(baseUrl, username, password);
 }
+
 async function vaultInit() {
   const input = await collectCredentials();
-  await saveCredentials(input);
+  out('Verifying the login...');
+  const i = await initializeProfile(input);
   const s = await vaultStatus();
   out('Credentials sealed with ' + s.backendLabel + '.');
-  out('  vault: ' + VAULT_FILE);
-  if (!s.strong) {
-    out('  note:  this backend keeps the key on disk next to the vault. On Windows/macOS a');
-    out('         host keyring (dpapi/keychain) is used automatically instead.');
-  }
-
-  out('Verifying the login...');
-  try {
-    const ctx = await connect({ force: true });
-    const i = ctx.info;
-    out('✓ Signed in as ' + i.fullname + ' (id ' + i.userid + ')');
-    out('  site: ' + i.sitename);
-    out('  API functions available: ' + (i.functions || []).length);
-  } catch (err) {
-    await deleteCredentials();
-    throw new Error('Login failed, nothing was stored: ' + err.message);
-  }
+  if (!s.strong && !process.env.MOODLE_VAULT_KEY) out('Keep the local key file private.');
+  out('Signed in as ' + i.fullname + ' (id ' + i.userid + ')');
+  out('  site: ' + i.sitename);
+  out('  API functions available: ' + (i.functions || []).length);
 }
 
 async function vaultStatusCmd() {
@@ -375,7 +384,7 @@ const HELP = [
   '  node cli.mjs courses               list my courses',
   '  node cli.mjs tree <courseid>       course structure as markdown',
   '  node cli.mjs cm <cmid>             one module by the id= from a Moodle URL',
-  '  node cli.mjs assign <cmid|id>      full assignment JSON',
+  '  node cli.mjs assign <cmid>      full assignment JSON',
   '  node cli.mjs files <courseid>      list course files',
   '  node cli.mjs dump <courseid> [--no-download] [--out DIR]   save the whole course',
   '',
@@ -385,7 +394,7 @@ const HELP = [
   '  node cli.mjs vault rotate          re-seal the vault with the current backend or key',
   '  node cli.mjs vault destroy --yes   delete the stored credentials and the token cache',
   '',
-  '  Flags: --json, --no-download, --out DIR, --base-url URL, --username NAME, --stdin',
+  '  Flags: --json, --no-download, --include-status, --out DIR, --base-url URL, --username NAME, --stdin',
   '  Env: MOODLE_BASE_URL, MOODLE_TZ, MOODLE_LOCAL_ADDR, MOODLE_NO_BIND=1, MOODLE_SECRETS_DIR,',
   '       MOODLE_SERVICE, MOODLE_VAULT_BACKEND, MOODLE_VAULT_KEY, MOODLE_USERNAME, MOODLE_PASSWORD,',
   '       MOODLE_ALLOW_HTTP=1, MOODLE_DEBUG=1',
@@ -425,7 +434,7 @@ async function main() {
 }
 
 main().catch((err) => {
-  process.stderr.write(`Error: ${err.message}\n`);
-  if (process.env.MOODLE_DEBUG && err.stack) process.stderr.write(err.stack + '\n');
+  process.stderr.write(`Error: ${scrub(err.message)}\n`);
+  if (process.env.MOODLE_DEBUG && err.stack) process.stderr.write(scrub(err.stack) + '\n');
   process.exit(1);
 });

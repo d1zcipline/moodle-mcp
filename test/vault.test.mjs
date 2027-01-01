@@ -11,6 +11,7 @@ const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'moodle-vault-test-'));
 process.env.MOODLE_SECRETS_DIR = dir;
 process.env.MOODLE_VAULT_BACKEND = 'aes-gcm';
 delete process.env.MOODLE_VAULT_KEY;
+delete process.env.MOODLE_BASE_URL;
 
 const vault = await import('../lib/vault.mjs');
 const auth = await import('../lib/auth.mjs');
@@ -97,4 +98,15 @@ test('a non-https site is refused', async () => {
     () => auth.saveCredentials({ username: 'a', password: 'b', baseUrl: 'http://moodle.example.edu' }),
     /Refusing a plain http/,
   );
+});
+
+test('token cache requires the exact site, profile and service', async () => {
+  const { baseUrl, profile } = await auth.saveCredentials(SECRET);
+  const cached = { baseUrl, profile, service: auth.SERVICE, token: 'test-token' };
+  await vault.writeVault(vault.TOKEN_VAULT_FILE, cached);
+  assert.equal(await auth.loadCachedToken(baseUrl, profile), cached.token);
+  assert.equal(await auth.loadCachedToken(baseUrl, 'other'), null);
+  assert.equal(await auth.loadCachedToken('https://other.invalid', profile), null);
+  await vault.writeVault(vault.TOKEN_VAULT_FILE, { ...cached, service: 'unrelated-service' });
+  assert.equal(await auth.loadCachedToken(baseUrl, profile), null);
 });

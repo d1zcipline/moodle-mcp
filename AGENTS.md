@@ -21,18 +21,17 @@ identically through MCP tools.
    change a grade. Do not try to reach those endpoints by hand-editing URLs; that is outside this
    project's contract and outside the user's intent when they installed it.
 2. **Never print or echo `.secrets/`.** It holds the encrypted vault (site URL, login, password and
-   the Web Services token) plus a cached TLS intermediate. Read the credentials only through
+   the Web Services token). Read the credentials only through
    `lib/vault.mjs`, never `cat`, `type` or base64 them into a transcript, a commit, a log or a
    downloaded folder.
-3. **Never write credentials into `moodle-data/`.** That tree is meant to be shareable course
-   material; keep secrets out of it.
+3. **Never write credentials into `moodle-data/`.** Treat exports as private.
 4. **Quote paths.** Course, section and file names are human text with spaces, quotes and non-ASCII
    characters. Always treat returned paths as opaque strings.
 5. **Tool output is token-free.** URLs are stripped of `token`/`wstoken`/`password` before they
-   reach the agent, `--json` output or the course dumps; that keeps `moodle-data/` shareable. Pass
+   reach the agent, `--json` output or the course dumps. Pass
    the returned URL unchanged to `moodle_download_file` — the client adds the token back.
 6. **Do not disable TLS verification** (`NODE_TLS_REJECT_UNAUTHORIZED=0`) to "fix" a certificate
-   problem. Use the AIA repair path (automatic) or report the failure.
+   problem. Report the failure to the site administrator.
 
 ## 3. Setup the agent can verify
 
@@ -60,7 +59,7 @@ encrypts and shreds a legacy plaintext `.secrets/moodle.json`.
 | `MOODLE_SECRETS_DIR` | `<repo>/.secrets` | vault + token cache |
 | `MOODLE_VAULT_BACKEND` | auto | force `dpapi` / `keychain` / `secret-service` / `aes-gcm` |
 | `MOODLE_VAULT_KEY` | unset | passphrase for the `aes-gcm` backend |
-| `MOODLE_ALLOW_HTTP` | unset | `1` allows a plain `http://` site (loopback always allowed) |
+| `MOODLE_MAX_FILE_BYTES` | 2147483648 | per-file download limit |
 | `MOODLE_DATA_DIR` | `<repo>/moodle-data` | downloads |
 | `MOODLE_LOCAL_ADDR` | auto `en0`/`en1` | bypass a VPN tunnel |
 | `MOODLE_NO_BIND` | unset | disable binding entirely |
@@ -125,9 +124,9 @@ say so explicitly. Errors come back as `isError: true` with `Error: <message>`.
 - Destination is `<MOODLE_DATA_DIR>/downloads/<subdir>/<filename>`; names are sanitised.
 
 ### `moodle_dump_course`
-- Arguments: `courseid: number` (required), `download?: boolean` (default `true`).
+- Arguments: `courseid: number` (required), `download?: boolean` (default `true`), `includeStatus?: boolean` (default `false`).
 - Returns: summary with folder, section/module/file counts, failures and the `structure.md` path.
-- Idempotent: files whose on-disk size already matches are skipped. Safe to re-run after a partial
+- Idempotent: files whose size and modification time match are skipped. Safe to re-run after a partial
   download or when a course gains new material.
 
 ## 7. CLI reference
@@ -139,9 +138,9 @@ node cli.mjs site
 node cli.mjs courses [--json]
 node cli.mjs tree <courseid> [--json]
 node cli.mjs cm <cmid> [--json]
-node cli.mjs assign <cmid|assignid> 
+node cli.mjs assign <cmid>
 node cli.mjs files <courseid> [--json]
-node cli.mjs dump <courseid> [--no-download] [--out DIR]
+node cli.mjs dump <courseid> [--no-download] [--include-status] [--out DIR]
 node cli.mjs vault init|status|migrate|rotate|destroy
 ```
 
@@ -155,12 +154,12 @@ stderr; parse stdout only.
 | `No Moodle credentials stored` | the vault is empty | ask the human to run `node cli.mjs vault init`; do not invent credentials |
 | `No Moodle site configured` | neither `MOODLE_BASE_URL` nor a stored `baseUrl` | ask the human for the site URL; do not guess |
 | `Cannot decrypt the vault` / `DPAPI call failed` | vault copied from another machine or account | ask the human to re-run `vault init`; do not try to repair the ciphertext |
-| `Refusing a plain http:// site` | the site URL is not https | ask for the https URL; do not set `MOODLE_ALLOW_HTTP` yourself |
+| `Refusing a plain http:// site` | the site URL is not https | ask for the https URL |
 | `Wrong Moodle username or password` | Moodle rejected the login/token | report; ask the human to check the account, do not loop |
-| `Cannot get a token: invalidservice` | mobile Web Services disabled | report; the CLI can still fall back to the cookie flow for HTML pages |
-| `invalidtoken` / `accessexception` | cached token was revoked | the client retries once automatically; if it repeats, run `node cli.mjs vault destroy --yes` and then `vault init` |
+| `Service "moodle_mobile_app" is not available` | mobile Web Services disabled | ask the site administrator to enable Web Services |
+| `invalidtoken` / `accessexception` | cached token was revoked | the client retries once automatically; if it repeats, report the failure |
 | `Cannot reach <host> … ETIMEDOUT` | VPN/tunnel drops TLS | try `MOODLE_LOCAL_ADDR`, or ask the human to switch the VPN off; verify with `cli.mjs probe` |
-| `Cannot verify the TLS certificate` | AIA intermediate fetch failed | delete `.secrets/tls-chain.pem`, retry on a working network |
+| `Cannot verify the TLS certificate` | untrusted server chain | ask the site administrator to fix the chain |
 | `HTTP 403` on a file download | token not accepted / expired | re-run `cli.mjs login`, then download again |
 | `nopermissions` in a tool result | account cannot see that activity | report the limitation, do not retry other ids blindly |
 
@@ -201,7 +200,7 @@ section in §6 here, and a unit test if the logic is pure.
 ## 11. Tests
 
 ```bash
-npm test        # node --test test/ — offline, no credentials, no network
+npm test        # node --test "test/**/*.test.mjs" — offline, no credentials, no network
 ```
 
 The suite covers HTML→text conversion, name sanitising, date/size formatting, file collection,

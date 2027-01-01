@@ -11,8 +11,8 @@ import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { ListToolsRequestSchema, CallToolRequestSchema } from '@modelcontextprotocol/sdk/types.js';
 
-import { connect, ROOT } from './lib/auth.mjs';
-import { redact, stripUrlSecrets } from './lib/http.mjs';
+import { connect, loadCredentials, ROOT } from './lib/auth.mjs';
+import { redact, scrub, stripUrlSecrets } from './lib/http.mjs';
 import {
   dumpCourse,
   resolveModule,
@@ -27,7 +27,7 @@ import {
 const here = path.dirname(fileURLToPath(import.meta.url));
 const pkg = JSON.parse(readFileSync(path.join(here, 'package.json'), 'utf8'));
 
-const DATA_DIR = process.env.MOODLE_DATA_DIR || path.join(ROOT, 'moodle-data');
+const DATA_DIR = path.resolve(process.env.MOODLE_DATA_DIR || path.join(ROOT, 'moodle-data'));
 
 function log(...a) {
   process.stderr.write(`[moodle-mcp] ${a.map((value) => redact(value)).join(' ')}\n`);
@@ -38,7 +38,12 @@ let session = null;
 let pending = null;
 
 async function getSession() {
-  if (session) return session;
+  if (session) {
+    const current = await loadCredentials();
+    if (current.profile && session.creds.profile === current.profile &&
+        current.baseUrl === session.creds.baseUrl && current.username === session.creds.username) return session;
+    session = null;
+  }
   if (!pending) {
     pending = connect()
       .then((s) => {
@@ -83,7 +88,7 @@ const TOOLS = [
       'Course outline as markdown: sections, every module (assignment, file, page, url) with its type, due dates and attached files. Use it to see what the course contains before downloading anything.',
     inputSchema: {
       type: 'object',
-      properties: { courseid: { type: 'number', description: 'Course id from moodle_courses' } },
+      properties: { courseid: { type: 'integer', minimum: 1, description: 'Course id from moodle_courses' } },
       required: ['courseid'],
       additionalProperties: false,
     },
@@ -94,7 +99,7 @@ const TOOLS = [
       'One course module by cmid — the numeric id= in a Moodle URL such as /mod/assign/view.php?id=12345. Returns name, type, course id and, for assignments, the due date and description.',
     inputSchema: {
       type: 'object',
-      properties: { cmid: { type: 'number', description: 'Course module id (id= from the URL)' } },
+      properties: { cmid: { type: 'integer', minimum: 1, description: 'Course module id (id= from the URL)' } },
       required: ['cmid'],
       additionalProperties: false,
     },
@@ -106,10 +111,14 @@ const TOOLS = [
     inputSchema: {
       type: 'object',
       properties: {
-        cmid: { type: 'number', description: 'Course module id from the URL' },
-        assignid: { type: 'number', description: 'Alternative: internal assignment id' },
-        courseid: { type: 'number', description: 'Required together with assignid' },
+        cmid: { type: 'integer', minimum: 1, description: 'Course module id from the URL' },
+        assignid: { type: 'integer', minimum: 1, description: 'Alternative: internal assignment id' },
+        courseid: { type: 'integer', minimum: 1, description: 'Required together with assignid' },
       },
+      oneOf: [
+        { required: ['cmid'], maxProperties: 1 },
+        { required: ['assignid', 'courseid'], maxProperties: 2 },
+      ],
       additionalProperties: false,
     },
   },
@@ -119,7 +128,7 @@ const TOOLS = [
       'Every downloadable file in a course: section, module, filename, size and a direct fileurl. Pass that url to moodle_download_file.',
     inputSchema: {
       type: 'object',
-      properties: { courseid: { type: 'number' } },
+      properties: { courseid: { type: 'integer', minimum: 1 } },
       required: ['courseid'],
       additionalProperties: false,
     },
@@ -142,11 +151,12 @@ const TOOLS = [
   {
     name: 'moodle_dump_course',
     description:
-      'Mirror a whole course to disk: structure.md, course.json, every file and every assignment with its description and attachments. Saved to moodle-data/<courseid>. Idempotent — already downloaded files are skipped by size.',
+      'Mirror a whole course to disk: structure.md, course.json, every file and every assignment with its description and attachments. Saved to moodle-data/<courseid>. Idempotent — already downloaded files are skipped by size and modification time.',
     inputSchema: {
       type: 'object',
       properties: {
-        courseid: { type: 'number' },
+        courseid: { type: 'integer', minimum: 1 },
+        includeStatus: { type: 'boolean', description: 'Include private submission status (default false)' },
         download: { type: 'boolean', description: 'Download files too (default true)' },
       },
       required: ['courseid'],
@@ -155,7 +165,28 @@ const TOOLS = [
   },
 ];
 
+function validateArgs(name, args) {
+  const schema = TOOLS.find((tool) => tool.name === name)?.inputSchema;
+  if (!schema) throw new Error('Unknown tool');
+  for (const [key, value] of Object.entries(args)) {
+    if (!Object.hasOwn(schema.properties, key)) throw new Error('Unexpected tool argument');
+    const { type } = schema.properties[key];
+    if (type === 'integer' ? !Number.isSafeInteger(value) || value < 1 : typeof value !== type) {
+      throw new Error('Invalid argument: ' + key);
+    }
+    if (type === 'string' && (!value.trim() || value.length > (key === 'url' ? 8192 : 255))) {
+      throw new Error('Invalid length: ' + key);
+    }
+  }
+  const matches = (rule) => (rule.required || []).every((k) => Object.hasOwn(args, k)) &&
+    Object.keys(args).length <= (rule.maxProperties ?? Infinity);
+  if (!matches(schema) || (schema.oneOf && !schema.oneOf.some(matches))) {
+    throw new Error('Missing or incompatible arguments for ' + name);
+  }
+}
+
 function text(value) {
+  value = scrub(value);
   return {
     content: [
       { type: 'text', text: typeof value === 'string' ? value : JSON.stringify(value, null, 2) },
@@ -199,6 +230,7 @@ function summarizeAttachments(assignment) {
 }
 
 async function callTool(name, args = {}) {
+  validateArgs(name, args);
   switch (name) {
     case 'moodle_whoami':
       return withSession(async ({ info, http }) =>
@@ -268,7 +300,7 @@ async function callTool(name, args = {}) {
           }
         }
         if (!assignment) {
-          return text('Assignment not found. Pass cmid, or assignid together with courseid.');
+          throw new Error('Assignment not found or unavailable.');
         }
         return text(
           [
@@ -324,17 +356,21 @@ async function callTool(name, args = {}) {
         const summary = await dumpCourse(ctx, courseid, {
           outDir,
           download: args.download !== false,
+          includeStatus: args.includeStatus === true,
         });
-        return text(
+        const result = text(
           [
             `Course dumped: ${summary.course.fullname}`,
             `- folder: ${outDir}`,
             `- sections: ${summary.sections}, modules: ${summary.modules}`,
             `- files: ${summary.files}, downloaded: ${summary.downloaded}, skipped: ${summary.skipped}, failed: ${summary.failed}`,
             `- assignments: ${summary.assignments.length}`,
+            '- attachment failures: ' + summary.attachmentsFailed + ', status failures: ' + summary.statusesFailed,
             `- structure: ${path.join(outDir, 'structure.md')}`,
           ].join('\n'),
         );
+        if (summary.failed) result.isError = true;
+        return result;
       });
 
     default:
@@ -354,7 +390,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
     log('tool failed', name, err.message);
     return {
       isError: true,
-      content: [{ type: 'text', text: `Error: ${err.message}` }],
+      content: [{ type: 'text', text: `Error: ${redact(err.message)}` }],
     };
   }
 });

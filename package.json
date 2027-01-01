@@ -13,7 +13,7 @@
     "education"
   ],
   "engines": {
-    "node": ">=18"
+    "node": ">=22.12.0"
   },
   "bin": {
     "moodle": "./cli.mjs",
